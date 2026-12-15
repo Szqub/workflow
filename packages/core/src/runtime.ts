@@ -10,8 +10,12 @@ import {
 } from '@workflow/utils';
 import { workflowDisplayName } from '@workflow/utils/parse-name';
 import {
+  type DeleteRunDataResult,
+  type DeleteRunsDataResult,
   type Event,
   getQueueTopicPrefix,
+  isLockTickQueueName,
+  LockTickPayloadSchema,
   type RunInput,
   resolveQueueNamespace,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
@@ -35,11 +39,16 @@ import {
   withHealthCheck,
 } from './runtime/helpers.js';
 import { withRunInputs } from './runtime/invocations.js';
+import { handleLockTick } from './runtime/lock-tick.js';
 import {
   authorizeQueueDelivery,
   createQueueAuthRefusalLogger,
   logQueueAuthSetting,
 } from './runtime/queue-auth.js';
+import type {
+  PrebuiltQuickJSBaseline,
+  WorkflowAssetLoader,
+} from './runtime/quickjs-runtime.js';
 import { ReplayBudget } from './runtime/replay-budget.js';
 import { resumeTrackingFromMessage } from './runtime/resume-latency.js';
 import { resolveRunSpec } from './runtime/run-spec-routing.js';
@@ -62,7 +71,7 @@ import {
   withWorkflowBaggage,
 } from './telemetry.js';
 
-export type { Event, WorkflowRun };
+export type { DeleteRunDataResult, DeleteRunsDataResult, Event, WorkflowRun };
 
 // per-copy-ok: caches this copy's own dynamic import of its spec 9 module,
 // which is per-copy as well.
@@ -117,6 +126,7 @@ export {
   type CancelRunOptions,
   cancelRun,
   cancelRuns,
+  deleteRuns,
   listStreams,
   pendingWakeUpWaits,
   type ReadStreamOptions,
@@ -299,6 +309,20 @@ export function workflowEntrypoint(
     namespace?: string;
     routeModuleBodyStartedAt?: number;
     basePath?: string;
+    /**
+     * Header of the QuickJS engine's baseline heap for `workflowCode`,
+     * prebuilt by the workflow builder; the heap itself is a file read with
+     * `loadAsset`. Only read by runs on the QuickJS engine; ignored when it
+     * was built by different engine code or for different workflow code.
+     */
+    quickjsBaseline?: PrebuiltQuickJSBaseline;
+    /**
+     * Reads a file the workflow builder shipped with this route, by name.
+     * Generated per framework integration, which knows where its
+     * deployment output puts the files. QuickJS requires its engine binaries
+     * but can recompute a missing baseline. Node runs never call this loader.
+     */
+    loadAsset?: WorkflowAssetLoader;
   }
 ): (req: Request) => Promise<Response> {
   setWorkflowBasePath(options?.basePath);
@@ -319,6 +343,25 @@ export function workflowEntrypoint(
         // when the message turns out to carry resume timing; taking it
         // unconditionally keeps it honest for the deliveries that do.
         const handlerEnteredAtMs = Date.now();
+        // A lock tick (`WorldCapabilities.lockTicks`) travels on its own
+        // reserved queue inside the workflow topics. It is no run's
+        // message: run it before anything below reads one.
+        if (isLockTickQueueName(metadata.queueName)) {
+          const tick = LockTickPayloadSchema.safeParse(message_);
+          if (!tick.success) {
+            runtimeLogger.error('Dropping a malformed lock tick message', {
+              messageId: metadata.messageId,
+            });
+            return;
+          }
+          // The re-arm and the wakes go to this route's own namespace,
+          // resolved at build time, not to what this process's env says.
+          await handleLockTick(worldHandlers, tick.data, metadata, {
+            namespace,
+          });
+          return;
+        }
+
         // Check if this is a health check message. It is a queue delivery
         // like any other, so it passed the route's queue auth check (the
         // World's queue sends it with the key). It only writes a status
@@ -463,7 +506,8 @@ export function workflowEntrypoint(
                 error: dehydratedError,
                 errorCode: RUN_ERROR_CODES.MAX_DELIVERIES_EXCEEDED,
               },
-              requestId
+              requestId,
+              namespace
             );
             if (written === 'superseded') {
               // A refusal does not prove that another orchestrator is
@@ -647,6 +691,8 @@ export function workflowEntrypoint(
                     replayBudget,
                     prefetchedRun: runSpec.run,
                     runSpecVersion: runSpec.specVersion,
+                    quickjsBaseline: options?.quickjsBaseline,
+                    loadAsset: options?.loadAsset,
                   });
                 }
               );

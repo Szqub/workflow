@@ -88,18 +88,18 @@ export const WorkflowExecutionMode = SemanticConvention<'replay' | 'retained'>(
  */
 export const WorkflowDynamic = SemanticConvention<boolean>('workflow.dynamic');
 
-/** Set on a `start()` that reserves a Hook token (`start({ experimental_hook })`). */
+/** Set on a `start()` that reserves a Hook token (`start({ hook })`). */
 export const WorkflowStartHook = SemanticConvention<boolean>(
   'workflow.start_hook'
 );
 
-/** The absolute retention a `start({ experimental_hook })` asked for, ISO 8601. */
+/** The absolute retention a `start({ hook })` asked for, ISO 8601. */
 export const WorkflowStartHookRetentionUntil = SemanticConvention<string>(
   'workflow.start_hook.retention_until'
 );
 
 /**
- * How a `start({ experimental_hook })` ended: `accepted` (the candidate is the token's
+ * How a `start({ hook })` ended: `accepted` (the candidate is the token's
  * owner), `rejected` (another run owns it; no run was created), `uncertain`
  * (queueing or admission could not be confirmed: `WorkflowStartError`), or
  * `failed` (a deterministic World answer or contract error).
@@ -108,13 +108,13 @@ export const WorkflowStartHookOutcome = SemanticConvention<
   'accepted' | 'rejected' | 'uncertain' | 'failed'
 >('workflow.start_hook.outcome');
 
-/** The run that owns the token, on a `rejected` `start({ experimental_hook })`. */
+/** The run that owns the token, on a `rejected` `start({ hook })`. */
 export const WorkflowStartHookConflictingRunId = SemanticConvention<string>(
   'workflow.start_hook.conflicting_run_id'
 );
 
 /**
- * Why the World refused a `start({ experimental_hook })` request it will never admit
+ * Why the World refused a `start({ hook })` request it will never admit
  * (`WorkflowWorldError.reason`): `invalid`, `expired`, `token_mismatch`,
  * `ordinary_run` or `disabled`. `disabled` also marks an answer given while
  * admission was switched off.
@@ -125,7 +125,7 @@ export const WorkflowStartHookRejectionReason = SemanticConvention<string>(
 
 /**
  * The error code (or, without one, the error name) a `failed` or `uncertain`
- * `start({ experimental_hook })` ended on. `WORLD_CONTRACT_ERROR` marks a World answer
+ * `start({ hook })` ended on. `WORLD_CONTRACT_ERROR` marks a World answer
  * that broke the admission contract, such as a refusal naming no owner;
  * `WorkflowStartError:queue` and `WorkflowStartError:admission` mark the
  * stage an `uncertain` start could not confirm.
@@ -135,7 +135,7 @@ export const WorkflowStartHookErrorCode = SemanticConvention<string>(
 );
 
 /**
- * How many times `start({ experimental_hook })` re-posted its candidate's `run_created`
+ * How many times `start({ hook })` re-posted its candidate's `run_created`
  * to confirm an uncertain admission in place. `0` when the first answer
  * settled it.
  */
@@ -144,7 +144,7 @@ export const WorkflowStartHookConfirmAttempts = SemanticConvention<number>(
 );
 
 /**
- * Set when publishing a `start({ experimental_hook })` candidate's queue message failed
+ * Set when publishing a `start({ hook })` candidate's queue message failed
  * without a permanent answer. An `accepted` outcome alongside it means the
  * message was published again after admission.
  */
@@ -218,7 +218,7 @@ export const WorkflowParkedEventType = SemanticConvention<string>(
 );
 
 /**
- * Payloads resumed into the run's start Hook (`start(workflow, args, { experimental_hook
+ * Payloads resumed into the run's start Hook (`start(workflow, args, { hook
  * })`) that the workflow had not opened with `createHook` when the replay
  * stopped. Counted apart from {@link WorkflowParkedEventsCount}: the workflow
  * may claim them later, or never (a start token used only as an idempotency
@@ -289,9 +289,30 @@ export const QuickJSSnapshotDeltaEvents = SemanticConvention<number>(
   'workflow.quickjs.snapshot.delta_events'
 );
 
-/** Time spent loading, verifying and decoding a persisted snapshot */
+/**
+ * Time spent loading and decoding a persisted snapshot, fetching its tail
+ * delta, restoring the VM heap, and replaying the delta events.
+ */
 export const QuickJSSnapshotRestoreMs = SemanticConvention<number>(
   'workflow.quickjs.snapshot.restore_ms'
+);
+
+/** Time spent fetching/decoding a persisted snapshot and loading its tail delta */
+export const QuickJSSnapshotLoadMs = SemanticConvention<number>(
+  'workflow.quickjs.snapshot.load_ms'
+);
+
+/**
+ * Whether setup skipped the full event-log load and read only the tail after
+ * the snapshot's cursor.
+ */
+export const QuickJSSnapshotTailLoad = SemanticConvention<boolean>(
+  'workflow.quickjs.snapshot.tail_load'
+);
+
+/** Whether a QuickJS snapshot was restored from the in-process parked cache */
+export const QuickJSSnapshotParked = SemanticConvention<boolean>(
+  'workflow.quickjs.snapshot.parked'
 );
 
 /** Why a stored snapshot was not restored (the invocation replayed in full) */
@@ -314,6 +335,36 @@ export const QuickJSSnapshotStoredBytes = SemanticConvention<number>(
   'workflow.quickjs.snapshot.stored_bytes'
 );
 
+/** Time spent compiling QuickJS WASM modules (0 ms when already cached) */
+export const QuickJSWasmCompileMs = SemanticConvention<number>(
+  'workflow.quickjs.wasm_compile_ms'
+);
+
+/** How the QuickJS VM obtained its bundle-initialized heap */
+export const QuickJSBaseline = SemanticConvention<
+  'cached' | 'hydrated' | 'ineligible' | 'disabled' | 'snapshot'
+>('workflow.quickjs.baseline');
+
+/** Time spent preparing or fetching the QuickJS baseline snapshot */
+export const QuickJSBaselineMs = SemanticConvention<number>(
+  'workflow.quickjs.baseline_ms'
+);
+
+/** Time spent instantiating/restoring the QuickJS VM and per-run bindings */
+export const QuickJSVmBootMs = SemanticConvention<number>(
+  'workflow.quickjs.vm_boot_ms'
+);
+
+/** Time spent replaying events in QuickJS's initial event drain loop */
+export const QuickJSReplayMs = SemanticConvention<number>(
+  'workflow.quickjs.replay_ms'
+);
+
+/** Number of events replayed in QuickJS's initial event drain loop */
+export const QuickJSEventsReplayed = SemanticConvention<number>(
+  'workflow.quickjs.events_replayed'
+);
+
 /** Active trace-correlation mode for this invocation (linked or continuous) */
 export const WorkflowTraceMode = SemanticConvention<'linked' | 'continuous'>(
   'workflow.trace.mode'
@@ -322,14 +373,99 @@ export const WorkflowTraceMode = SemanticConvention<'linked' | 'continuous'>(
 /** Whether this workflow invocation is using the turbo first-delivery path */
 export const WorkflowTurbo = SemanticConvention<boolean>('workflow.turbo');
 
+/**
+ * Whether this delivery is a start Hook candidate's first delivery, which
+ * writes `run_started` before loading the log
+ */
+export const WorkflowStartHookFirstDelivery = SemanticConvention<boolean>(
+  'workflow.start_hook.first_delivery'
+);
+
+/**
+ * Why a start Hook candidate's first delivery fell back to a full load: its
+ * `run_started` was refused by the in-band fence (`fence`) or with a conflict,
+ * which does not say whether the run finished (`conflict`), or the write's
+ * skipped-slot report stopped short or left a hole (`report`)
+ */
+export const WorkflowStartHookFirstDeliveryFallback = SemanticConvention<
+  'fence' | 'conflict' | 'report'
+>('workflow.start_hook.first_delivery.fallback');
+
+/**
+ * A start Hook candidate's first delivery acknowledged its message without
+ * loading the log, because its `run_started` found the run already ended
+ */
+export const WorkflowStartHookFirstDeliveryRunEnded =
+  SemanticConvention<boolean>('workflow.start_hook.first_delivery.run_ended');
+
 /** The delivery found nothing new since the last consumed position. */
 export const WorkflowNoopDelivery = SemanticConvention<boolean>(
   'workflow.noop_delivery'
 );
 
+/**
+ * Why a delivery was a no-op: `terminal` acknowledged a run this process saw
+ * end without reading anything, `tail` read the log tail and found nothing
+ * new since the consumed position, `hop` only sent a long wait's next timer.
+ */
+export const WorkflowNoopDeliveryReason = SemanticConvention<
+  'terminal' | 'tail' | 'hop'
+>('workflow.noop_delivery.reason');
+
+/** Time this delivery lingered for a wait due soon, in milliseconds. */
+export const WorkflowLingerWaitMs = SemanticConvention<number>(
+  'workflow.linger.wait_ms'
+);
+
+/** Time this delivery lingered for a background step, in milliseconds. */
+export const WorkflowLingerStepMs = SemanticConvention<number>(
+  'workflow.linger.step_ms'
+);
+
+/** Time this delivery lingered for open hooks, in milliseconds. */
+export const WorkflowLingerHookMs = SemanticConvention<number>(
+  'workflow.linger.hook_ms'
+);
+
+/**
+ * The delivery's wake named an event above the last consumed position
+ * (`wakeEventId`), so it skipped the tail read that decides a no-op delivery.
+ */
+export const WorkflowNoopCheckSkipped = SemanticConvention<boolean>(
+  'workflow.noop_check_skipped'
+);
+
 /** The in-band fence refused this orchestrator delivery's write. */
 export const WorkflowSuperseded = SemanticConvention<boolean>(
   'workflow.superseded'
+);
+
+/**
+ * This orchestrator delivery's `run_started` conflicted with an earlier start
+ * of the run (a replayed first delivery, or a lost race), so it continued in
+ * place from a full load.
+ */
+export const WorkflowStartConflictRestart = SemanticConvention<boolean>(
+  'workflow.start_conflict_restart'
+);
+
+/**
+ * The age, from when the queue first enqueued it, of a run's first
+ * orchestrator message whose first delivery skipped turbo because it was too
+ * old to be a first delivery (see `TURBO_FIRST_DELIVERY_MAX_AGE_MS`).
+ */
+export const WorkflowTurboSkippedMessageAgeMs = SemanticConvention<number>(
+  'workflow.turbo_skipped_message_age_ms'
+);
+
+/**
+ * This delivery of a run's first orchestrator message reported delivery
+ * count 1, yet its full load found a `run_started` it did not write: a
+ * platform's replay of a first delivery that already ran. It re-sends the
+ * step messages its predecessor may have left unsent, as a redelivery would.
+ */
+export const WorkflowReplayedFirstDelivery = SemanticConvention<boolean>(
+  'workflow.replayed_first_delivery'
 );
 
 /**
@@ -896,12 +1032,13 @@ export const StepDeliveryReason = SemanticConvention<string>(
 
 /**
  * What a background step's delivery read to decide: `none` (a plain first
- * delivery), `step_tail` (the step's latest event, which showed a retry not
- * yet due) or `full_log` (the run's whole log).
+ * delivery) or `full_log` (the run's whole log). Earlier versions also
+ * reported `step_tail`, for a delivery decided from the step's latest event
+ * alone.
  */
-export const StepDeliveryLogRead = SemanticConvention<
-  'none' | 'step_tail' | 'full_log'
->('step.delivery.log_read');
+export const StepDeliveryLogRead = SemanticConvention<'none' | 'full_log'>(
+  'step.delivery.log_read'
+);
 
 /** The delay a `redeliver` delivery asked the queue for, in seconds. */
 export const StepDeliveryTimeoutSeconds = SemanticConvention<number>(
@@ -1063,6 +1200,19 @@ export const WorldParseFormat = SemanticConvention<'cbor' | 'json'>(
 /** Number of pagination pages loaded when fetching workflow events */
 export const WorkflowEventsPagesLoaded = SemanticConvention<number>(
   'workflow.events.pages_loaded'
+);
+
+/**
+ * Whether an event log load stopped following `hasMore` because it already
+ * held the run's event ceiling: the log holds at least that many events.
+ */
+export const WorkflowEventsLoadStoppedAtLimit = SemanticConvention<boolean>(
+  'workflow.events.load_stopped_at_limit'
+);
+
+/** The run's event ceiling a load stopped at. */
+export const WorkflowEventsLimit = SemanticConvention<number>(
+  'workflow.events.limit'
 );
 
 // Queue timing breakdown attributes (workflow-specific)

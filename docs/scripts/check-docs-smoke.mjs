@@ -239,6 +239,47 @@ const assertChangelogData = async () => {
   }
 };
 
+/**
+ * `// @setup` lines are type-check-only declarations in code samples, stripped
+ * at build time (lib/remark-strip-setup-lines.ts). A page whose source has
+ * them must show none, in its HTML or its markdown export.
+ */
+const assertNoSetupLines = async (path) => {
+  for (const url of [path, `${path}.md`]) {
+    const res = await fetchWithTrustedSources(`${BASE_URL}${url}`);
+    if (!res.ok) {
+      throw new Error(`${url} returned ${res.status}`);
+    }
+    const body = await res.text();
+    if (body.includes('@setup')) {
+      throw new Error(
+        `${url} renders a // @setup line, which should be stripped at build time`
+      );
+    }
+  }
+};
+
+/**
+ * `<Spec8Note>` is expanded into a callout with a fixed lead at build time
+ * (lib/remark-spec8-note.ts). A page that uses it must show the lead and no
+ * raw tag, in its HTML and its markdown export.
+ */
+const assertSpec8NotesExpanded = async (path) => {
+  for (const url of [path, `${path}.md`]) {
+    const res = await fetchWithTrustedSources(`${BASE_URL}${url}`);
+    if (!res.ok) {
+      throw new Error(`${url} returned ${res.status}`);
+    }
+    const body = await res.text();
+    if (body.includes('Spec8Note')) {
+      throw new Error(`${url} renders a raw <Spec8Note> tag`);
+    }
+    if (!body.includes('For runs started before v5.8.0')) {
+      throw new Error(`${url} is missing the <Spec8Note> lead`);
+    }
+  }
+};
+
 const checks = [
   {
     name: 'Deployment protection',
@@ -277,6 +318,18 @@ const checks = [
       ),
   },
   {
+    name: 'No @setup lines - foundations rate limits',
+    run: () => assertNoSetupLines('/docs/foundations/rate-limits'),
+  },
+  {
+    name: 'No @setup lines - cookbook rate limiting',
+    run: () => assertNoSetupLines('/cookbook/common-patterns/rate-limiting'),
+  },
+  {
+    name: 'Spec 8 notes expanded - runtime tuning',
+    run: () => assertSpec8NotesExpanded('/docs/configuration/runtime-tuning'),
+  },
+  {
     name: 'HTML meta - worlds index',
     run: () => assertHtmlMeta('/worlds', '/og/worlds'),
   },
@@ -299,6 +352,14 @@ const checks = [
   {
     name: 'HTML meta - worlds upgrading-to-v5',
     run: () => assertHtmlMeta('/worlds/upgrading-to-v5', '/og/worlds'),
+  },
+  {
+    name: 'HTML meta - worlds self-hosted-web-ui',
+    run: () => assertHtmlMeta('/worlds/self-hosted-web-ui', '/og/worlds'),
+  },
+  {
+    name: 'HTML meta - worlds postgres-encryption',
+    run: () => assertHtmlMeta('/worlds/postgres-encryption', '/og/worlds'),
   },
   {
     name: 'HTML meta - world vercel (v4)',
@@ -399,7 +460,31 @@ const checks = [
     name: 'Sitemap',
     run: () => assertXmlResponse('/sitemap.xml'),
   },
+  // Every Vercel deployment serves the working tree's docs at /canary/docs
+  // (see sync-release-docs.mjs); a local build only does with `--canary`.
+  ...(USE_REMOTE
+    ? [{ name: 'Canary docs page', run: assertCanaryDocsPage }]
+    : []),
 ];
+
+async function assertCanaryDocsPage() {
+  const path = '/canary/docs/foundations/workflows-and-steps';
+  const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);
+  if (!res.ok) {
+    throw new Error(`${path} returned ${res.status}`);
+  }
+  const html = await res.text();
+  if (!html.includes('Viewing unreleased docs')) {
+    throw new Error(`${path} is missing the unreleased-docs banner`);
+  }
+  if (!/<meta[^>]+name=["']robots["'][^>]+noindex/i.test(html)) {
+    throw new Error(`${path} is not marked noindex`);
+  }
+  // Content and sidebar links must stay inside canary.
+  if (!html.includes('href="/canary/docs/')) {
+    throw new Error(`${path} has no links into /canary/docs`);
+  }
+}
 
 const assertXmlResponse = async (path) => {
   const res = await fetchWithTrustedSources(`${BASE_URL}${path}`);

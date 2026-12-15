@@ -1,5 +1,40 @@
 # @workflow/ai
 
+## 5.0.9
+
+### Patch Changes
+
+- [#5762](https://github.com/vercel/workflow/pull/5762) [`f63bf73`](https://github.com/vercel/workflow/commit/f63bf73437980bdb859ada441b21cf6c91b64105) Thanks [@div-cowboy](https://github.com/div-cowboy)! - Fix `DurableAgent` `uiMessages` missing tool output when `stopWhen` or `maxSteps` ends the loop on a tool call
+
+## 5.0.8
+
+### Patch Changes
+
+- [#5961](https://github.com/vercel/workflow/pull/5961) [`333d390`](https://github.com/vercel/workflow/commit/333d390f2e4964b78daf46e9b043dc16dd445e4e) Thanks [@VaguelySerious](https://github.com/VaguelySerious)! - Fix `DurableAgent` rejecting tools whose input schema has no validator, such as MCP tools
+
+## 5.0.7
+
+### Patch Changes
+
+- Updated dependencies [[`e74b97c`](https://github.com/vercel/workflow/commit/e74b97ccce4453bec7cd411c7edfcf055137c40f)]:
+  - @workflow/utils@5.2.1
+
+## 5.0.6
+
+### Patch Changes
+
+- Updated dependencies [[`dcd915c`](https://github.com/vercel/workflow/commit/dcd915c4d075e7e389236e32e7622b6b6b8ac7e0)]:
+  - @workflow/utils@5.2.0
+
+## 5.0.5
+
+### Patch Changes
+
+- [#5367](https://github.com/vercel/workflow/pull/5367) [`7404b8f`](https://github.com/vercel/workflow/commit/7404b8f4cae9c09887deb3bcb2bb1f646ee6db0f) Thanks [@pranaygp](https://github.com/pranaygp)! - Publish smaller packages: compiled tests and declaration maps are no longer included, `@workflow/world` no longer ships its TypeScript sources, and the inline source maps no longer embed the original sources. Stack traces still map to the original file, line and column, but since `src/` is not published, debuggers and dev-server error overlays no longer show source code for frames inside `@workflow/*` packages. `@workflow/web-shared` also stops publishing its tests.
+- Updated dependencies [[`7404b8f`](https://github.com/vercel/workflow/commit/7404b8f4cae9c09887deb3bcb2bb1f646ee6db0f), [`8f748ba`](https://github.com/vercel/workflow/commit/8f748ba060e26b0787948d927ef07ee24c5d2c0c)]:
+  - @workflow/serde@5.0.1
+  - @workflow/utils@5.1.1
+
 ## 5.0.4
 
 ### Patch Changes

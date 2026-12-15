@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
@@ -8,7 +9,7 @@ import {
 } from '@workflow/world';
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { createQueue } from '../src/queue.js';
+import { createQueue, DEFAULT_SHUTDOWN_GRACE_MS } from '../src/queue.js';
 import { TestPool } from './pool.js';
 
 /**
@@ -36,6 +37,7 @@ describe('Postgres queue HTTP deadlines (integration)', () => {
     | 'headers'
     | 'body'
     | 'abort'
+    | 'held'
     | 'hook'
     | 'serial'
     | 'reschedule'
@@ -51,6 +53,18 @@ describe('Postgres queue HTTP deadlines (integration)', () => {
     container = await new PostgreSqlContainer('postgres:15-alpine').start();
     connectionString = container.getConnectionUri();
     pool = new TestPool({ connectionString, max: 4 });
+    // The run delivery leases that serialize a spec 9 run's deliveries, as
+    // `bootstrap` creates them (migration 0031).
+    await pool.query('CREATE SCHEMA IF NOT EXISTS workflow');
+    await pool.query(
+      await readFile(
+        new URL(
+          '../src/drizzle/migrations/0031_add_run_delivery_leases.sql',
+          import.meta.url
+        ),
+        'utf8'
+      )
+    );
     server = createServer(async (request, response) => {
       const body = (await request.toArray()) as Buffer[];
       attempts.push(String(request.headers['x-vqs-message-attempt']));
@@ -60,6 +74,11 @@ describe('Postgres queue HTTP deadlines (integration)', () => {
       response.on('close', () => disconnected.resolve());
       accepted.resolve();
       if (phase === 'abort') return;
+      if (phase === 'held') {
+        await releaseInlineStep.promise;
+        response.end('{}');
+        return;
+      }
       if (phase === 'reschedule') {
         // Ask for the same message again twice, then acknowledge it.
         response.end(
@@ -330,10 +349,51 @@ describe('Postgres queue HTTP deadlines (integration)', () => {
     }
   });
 
-  // The handler never answers, so `close()` waits out Graphile Worker's
-  // graceful shutdown (`gracefulShutdownAbortTimeout`, 5s by default, which
-  // this World does not override) before the abort under test fires: the
-  // test takes just over 5s by design, past vitest's default budget.
+  // The delivery outlasts Graphile Worker's own 5s shutdown default: with
+  // `shutdownGraceMs` above its run time, `close()` waits for it, and the job
+  // completes instead of being aborted and failed for a retry.
+  test('close() lets a running delivery finish within shutdownGraceMs', async () => {
+    phase = 'held';
+    attempts = [];
+    accepted = Promise.withResolvers<void>();
+    releaseInlineStep = Promise.withResolvers<void>();
+    const holdMs = DEFAULT_SHUTDOWN_GRACE_MS + 1_000;
+    const queue = createQueue(
+      {
+        connectionString,
+        queueConcurrency: 1,
+        applicationManagedShutdown: true,
+        shutdownGraceMs: holdMs * 4,
+      },
+      pool
+    );
+    try {
+      const { messageId } = await queue.queue(
+        `${getQueueTopicPrefix('workflow')}test`,
+        { runId: `run_${randomUUID()}` }
+      );
+      await accepted.promise;
+      const release = setTimeout(() => releaseInlineStep.resolve(), holdMs);
+      const started = Date.now();
+      await queue.close();
+      clearTimeout(release);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(holdMs - 50);
+      const jobs = await pool.query(
+        'SELECT count(*)::int AS count FROM graphile_worker._private_jobs WHERE key = $1',
+        [messageId]
+      );
+      expect(jobs.rows[0].count).toBe(0);
+      expect(attempts).toEqual(['1']);
+    } finally {
+      releaseInlineStep.resolve();
+      await queue.close();
+      await pool.query('TRUNCATE graphile_worker._private_jobs');
+    }
+  }, 60_000);
+
+  // The handler never answers, so `close()` waits out the shutdown grace
+  // (`shutdownGraceMs`, Graphile Worker's `gracefulShutdownAbortTimeout`)
+  // before the abort under test fires.
   test('shutdown still aborts a pending delivery and releases its job', async () => {
     phase = 'abort';
     accepted = Promise.withResolvers<void>();
@@ -343,6 +403,7 @@ describe('Postgres queue HTTP deadlines (integration)', () => {
         connectionString,
         queueConcurrency: 1,
         applicationManagedShutdown: true,
+        shutdownGraceMs: 200,
       },
       pool
     );

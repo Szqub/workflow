@@ -1,66 +1,118 @@
 // @vitest-environment node
-import { execFile } from 'node:child_process';
-import {
-  copyFile,
-  mkdir,
-  mkdtemp,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { execFile, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { parseBasename } from './server.js';
 
-const exec = promisify(execFile);
-let fixture: string;
+describe('parseBasename', () => {
+  it.each([
+    [undefined, ''],
+    ['', ''],
+    ['/', ''],
+    ['/workflows', '/workflows'],
+    ['/workflows/', '/workflows'],
+    ['/ops/workflows', '/ops/workflows'],
+  ])('%s -> %s', (input, expected) => {
+    expect(parseBasename(input)).toBe(expected);
+  });
 
-beforeAll(async () => {
-  fixture = await mkdtemp(path.join(tmpdir(), 'workflow-web-server-'));
-  await mkdir(path.join(fixture, 'build/server'), { recursive: true });
-  await mkdir(path.join(fixture, 'node_modules'));
-  await symlink(
-    path.resolve('node_modules/srvx'),
-    path.join(fixture, 'node_modules/srvx'),
-    'junction'
-  );
-  await writeFile(path.join(fixture, 'package.json'), '{"type":"module"}');
-  // Exercise the actual HTTP listener without building the UI.
-  await writeFile(
-    path.join(fixture, 'build/server/index.js'),
-    'export const createFetchHandler = () => () => new Response("fixture");'
-  );
-  for (const file of ['server.js', 'static.js']) {
-    await copyFile(path.resolve(file), path.join(fixture, file));
-  }
-  await writeFile(
-    path.join(fixture, 'probe.mjs'),
-    `import { startServer } from './server.js';
+  it.each([
+    'workflows',
+    '//evil.example.com',
+    '/a/../b',
+    '/a b',
+    '/a?b',
+  ])('refuses %s', (input) => {
+    expect(() => parseBasename(input)).toThrow(/basename/);
+  });
+});
+
+describe('direct invocation through a symlink', () => {
+  it('starts server.js when invoked through a symlinked directory (as under pnpm)', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'workflow-web-symlink-'));
+    const pkgDir = path.dirname(fileURLToPath(import.meta.url));
+    const linkDir = path.join(dir, 'web-link');
+    symlinkSync(pkgDir, linkDir, 'junction');
+    try {
+      // Trigger fast fail-closed config validation so we prove startServer()
+      // actually ran without needing to bind a port.
+      const result = spawnSync(
+        process.execPath,
+        [path.join(linkDir, 'server.js')],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            WORKFLOW_WEB_AUTH: '',
+            WORKFLOW_WEB_AUTH_ISSUER: 'https://issuer.example.com',
+          },
+        }
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(/WORKFLOW_WEB_AUTH_ISSUER/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('production server listener', () => {
+  const pkgDir = path.dirname(fileURLToPath(import.meta.url));
+  let fixture: string;
+
+  beforeAll(async () => {
+    fixture = await mkdtemp(path.join(tmpdir(), 'workflow-web-listener-'));
+    await mkdir(path.join(fixture, 'build/server'), { recursive: true });
+    symlinkSync(
+      path.join(pkgDir, 'node_modules'),
+      path.join(fixture, 'node_modules'),
+      'junction'
+    );
+    await writeFile(path.join(fixture, 'package.json'), '{"type":"module"}');
+    // Exercise the actual HTTP listener without building the UI.
+    await writeFile(
+      path.join(fixture, 'build/server/index.js'),
+      'export const createFetchHandler = () => () => new Response("fixture");'
+    );
+    for (const file of ['server.js', 'static.js', 'host-guard.js', 'auth.js']) {
+      await copyFile(path.join(pkgDir, file), path.join(fixture, file));
+    }
+    await writeFile(
+      path.join(fixture, 'probe.mjs'),
+      `import { startServer } from './server.js';
 const server = await startServer();
 try {
   console.log(JSON.stringify(server.node.server.address()));
 } finally {
   await server.close();
 }`
-  );
-});
+    );
+  });
 
-afterAll(async () => {
-  if (fixture) await rm(fixture, { recursive: true, force: true });
-});
+  afterAll(async () => {
+    if (fixture) await rm(fixture, { recursive: true, force: true });
+  });
 
-describe('production server listener', () => {
-  it.each<[string | undefined, string | RegExp, boolean]>([
-    [undefined, '127.0.0.1', false],
-    ['', '127.0.0.1', false],
-    ['localhost', /^(127\.0\.0\.1|::1)$/, false],
-    ['0.0.0.0', '0.0.0.0', true],
-  ])('binds with HOST=%s', async (host, address, warning) => {
+  const allInterfaces = /^(::|0\.0\.0\.0)$/;
+
+  it.each<[Record<string, string>, string | RegExp]>([
+    [{}, '127.0.0.1'],
+    [{ HOST: '' }, '127.0.0.1'],
+    [{ HOST: '0.0.0.0' }, '0.0.0.0'],
+    [{ WORKFLOW_WEB_AUTH: 'none' }, allInterfaces],
+    [{ WORKFLOW_WEB_AUTH: 'none', HOST: '127.0.0.1' }, '127.0.0.1'],
+  ])('binds with %j', async (vars, address) => {
     const env: NodeJS.ProcessEnv = { ...process.env, PORT: '0' };
-    delete env.HOST;
-    if (host !== undefined) env.HOST = host;
-    const { stdout, stderr } = await exec(
+    for (const key of Object.keys(env)) {
+      if (key === 'HOST' || key.startsWith('WORKFLOW_WEB_')) delete env[key];
+    }
+    Object.assign(env, vars);
+    const { stdout } = await promisify(execFile)(
       process.execPath,
       [path.join(fixture, 'probe.mjs')],
       { env, timeout: 10_000 }
@@ -72,6 +124,5 @@ describe('production server listener', () => {
       expect(listener.address).toMatch(address);
     }
     expect(listener.port).toBeGreaterThan(0);
-    expect(stderr.includes('no built-in authentication')).toBe(warning);
   });
 });

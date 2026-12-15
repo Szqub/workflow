@@ -5,6 +5,8 @@ import {
 } from '@vercel/geistdocs/source-config';
 import { defineDocs } from 'fumadocs-mdx/config';
 import { z } from 'zod';
+import { remarkSpec8Note } from './lib/remark-spec8-note';
+import { remarkStripSetupLines } from './lib/remark-strip-setup-lines';
 
 // You can customise Zod schemas for frontmatter and `meta.json` here
 // see https://fumadocs.dev/docs/mdx/collections
@@ -32,6 +34,27 @@ export const v4docs = defineDocs({
 export const v5docs = defineDocs({
   dir: 'content/docs/v5',
   docs: {
+    schema: docsSchema,
+    postprocess: {
+      includeProcessedMarkdown: true,
+    },
+  },
+  meta: {
+    schema: geistdocsMetaSchema,
+  },
+});
+
+// Canary docs: on production, scripts/sync-release-docs.mjs pins /docs to the
+// latest published release and copies the working tree's docs (unreleased) to
+// content/canary/docs/**, served at /canary/docs/*. Preview deployments get the
+// same copy. Empty (only .gitkeep) in a local build unless it asks for canary.
+export const canaryDocs = defineDocs({
+  dir: 'content/canary',
+  docs: {
+    // Page bodies load on first request, so none of these pages are
+    // prerendered. They are still compiled at build time, which adds one docs
+    // tree's worth of MDX to every Vercel build.
+    async: true,
     schema: docsSchema,
     postprocess: {
       includeProcessedMarkdown: true,
@@ -71,4 +94,12 @@ export const worldsV5Docs = defineDocs({
   },
 });
 
-export default defineGeistdocsSourceConfig();
+export default defineGeistdocsSourceConfig({
+  mdxOptions: {
+    // Drop `// @setup` type-check-only lines from code samples before they
+    // are rendered or exported as markdown. See lib/remark-strip-setup-lines.ts.
+    // Expand `<Spec8Note>` into a callout with its fixed lead, in the rendered
+    // page and the markdown export alike. See lib/remark-spec8-note.ts.
+    remarkPlugins: [remarkStripSetupLines, remarkSpec8Note],
+  },
+});

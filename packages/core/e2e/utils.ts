@@ -6,10 +6,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createWorkflowUrl } from '@workflow/utils';
 import { createWorld as createVercelTestWorld } from '@workflow/world-vercel';
-import { onTestFailed, TestRunner } from 'vitest';
+import { expect, onTestFailed, TestRunner } from 'vitest';
 import { fetchWithTrustedSources } from '../../../scripts/trusted-sources-headers.mjs';
 import type { Run } from '../src/runtime';
 import { getWorld, start as runtimeStart, setWorld } from '../src/runtime';
+import type { WorkflowVmMode } from '../src/runtime/vm-mode';
 import { hydrateRunError } from '../src/serialization';
 import { getWorkbenchAppPath } from './workbench-path';
 
@@ -388,6 +389,37 @@ export function hasNestedStepStackFrames(): boolean {
   return appName !== 'nextjs-turbopack' || Boolean(process.env.DEV_TEST_CONFIG);
 }
 
+export function expectStepFrame(
+  stack: string,
+  name: string,
+  file: string,
+  statement: string
+): void {
+  if (!hasStepSourceMaps()) {
+    expect(stack).toContain(name);
+    return;
+  }
+
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../../workbench/example/workflows', file),
+    'utf8'
+  );
+  const lines = source
+    .split('\n')
+    .flatMap((line, index) => (line.includes(statement) ? [index + 1] : []));
+  expect(lines, `"${statement}" in ${file}`).toHaveLength(1);
+
+  // node can name a mapped frame from another module's caller site (#6082), so its line also counts
+  const position = `${file}:${lines[0]}:`;
+  const frames = stack
+    .split('\n')
+    .filter((frame) => frame.includes(`${file}:`));
+  expect(
+    frames.some((frame) => frame.includes(name) || frame.includes(position)),
+    `a ${file} frame named ${name} or at ${position}\n${stack}`
+  ).toBe(true);
+}
+
 /**
  * Checks if workflow error source maps are expected to work in the current test environment.
  * TODO: ideally it should work consistently everywhere and we should fix the issues and
@@ -430,7 +462,7 @@ function getCliArgs(): string {
     return '';
   }
 
-  return `--backend vercel --verbose`;
+  return `--backend vercel`;
 }
 
 // ---------------------------------------------------------------------------
@@ -532,12 +564,17 @@ const awaitCommand = async (
         cwd,
         env: {
           ...process.env,
-          DEBUG: '1',
           WORKFLOW_NO_UPDATE_CHECK: '1',
           ...envOverrides,
+          DEBUG: '',
         },
       });
 
+      const privateBackendUrl = process.env.VERCEL_WORKFLOW_SERVER_URL;
+      const sanitizeOutput = (text: string) =>
+        privateBackendUrl
+          ? text.replaceAll(privateBackendUrl, '[REDACTED]')
+          : text;
       let stdout = '';
       let stderr = '';
 
@@ -546,7 +583,6 @@ const awaitCommand = async (
           const text = Buffer.isBuffer(chunk)
             ? chunk.toString('utf8')
             : String(chunk);
-          process.stdout.write(chunk);
           stdout += text;
         });
       }
@@ -556,7 +592,6 @@ const awaitCommand = async (
           const text = Buffer.isBuffer(chunk)
             ? chunk.toString('utf8')
             : String(chunk);
-          process.stderr.write(chunk);
           stderr += text;
         });
       }
@@ -567,6 +602,12 @@ const awaitCommand = async (
       });
       child.on('close', (code, signal) => {
         noteCliSettled();
+        // Sanitize complete streams before logging or returning them: the URL
+        // can straddle chunks, and reporters persist errors outside CI masking.
+        stdout = sanitizeOutput(stdout);
+        stderr = sanitizeOutput(stderr);
+        if (stdout) process.stdout.write(stdout);
+        if (stderr) process.stderr.write(stderr);
         if (code !== 0) {
           const exitReason = signal
             ? `killed by signal ${signal}`
@@ -599,14 +640,7 @@ export const cliInspectJson = async (args: string) => {
       ...inspectArgs,
       ...cliArgs,
     ],
-    cliAppPath,
-    undefined,
-    {
-      // e2e assertions read entities immediately after writing them; the
-      // analytics store ingests asynchronously and can miss the freshest
-      // rows. Force the storage-backed list paths for determinism.
-      WORKFLOW_DISABLE_ANALYTICS_READS: '1',
-    }
+    cliAppPath
   );
   if (!result.stdout.trim()) {
     throw new Error(
@@ -1166,6 +1200,49 @@ export async function waitForRunPickup(
   }
 }
 
+type StartArgs<T> = Parameters<typeof runtimeStart<T>>;
+
+/**
+ * `start()` arguments with `extra` merged into the options, whichever of the
+ * `start(workflow, options)` and `start(workflow, args, options)` forms the
+ * call used. Options the call already set win.
+ */
+function withStartOptions<T>(
+  args: StartArgs<T>,
+  extra: Record<string, unknown>
+): StartArgs<T> {
+  const [workflow, argsOrOptions, maybeOptions] = args as unknown as [
+    StartArgs<T>[0],
+    unknown,
+    Record<string, unknown> | undefined,
+  ];
+  const optionsFirst =
+    argsOrOptions !== undefined && !Array.isArray(argsOrOptions);
+  const options = {
+    ...extra,
+    ...((optionsFirst ? argsOrOptions : maybeOptions) as
+      | Record<string, unknown>
+      | undefined),
+  };
+  return (optionsFirst
+    ? [workflow, options]
+    : [workflow, argsOrOptions ?? [], options]) as unknown as StartArgs<T>;
+}
+
+/** The options object of a `start()` call, in either argument form. */
+function startOptionsOf<T>(
+  args: StartArgs<T>
+): Record<string, unknown> | undefined {
+  const [, argsOrOptions, maybeOptions] = args as unknown as [
+    unknown,
+    unknown,
+    Record<string, unknown> | undefined,
+  ];
+  return argsOrOptions !== undefined && !Array.isArray(argsOrOptions)
+    ? (argsOrOptions as Record<string, unknown>)
+    : maybeOptions;
+}
+
 /**
  * `start()` stamped with the highest spec version the app's runtime accepts
  * when that is lower than this process's (see
@@ -1173,36 +1250,47 @@ export async function waitForRunPickup(
  * wins. Use it wherever the suite would call `start()` directly.
  */
 export async function startAtTargetSpecVersion<T>(
-  ...args: Parameters<typeof runtimeStart<T>>
+  ...args: StartArgs<T>
 ): Promise<Run<T>> {
   const target = getConformanceConfig()?.maxSpecVersion;
   if (target === undefined) return runtimeStart<T>(...args);
-  const [workflow, argsOrOptions, maybeOptions] = args as unknown as [
-    Parameters<typeof runtimeStart<T>>[0],
-    unknown,
-    Record<string, unknown> | undefined,
-  ];
-  const optionsFirst =
-    argsOrOptions !== undefined && !Array.isArray(argsOrOptions);
-  const options = (optionsFirst ? argsOrOptions : maybeOptions) as
-    | Record<string, unknown>
-    | undefined;
+  const options = startOptionsOf(args);
   if (options?.specVersion !== undefined) return runtimeStart<T>(...args);
   const world =
     (options?.world as { specVersion?: number } | undefined) ??
     (await getWorld());
   const local = world.specVersion;
   if (local === undefined || target >= local) return runtimeStart<T>(...args);
-  const stamped = { ...options, specVersion: target };
-  return (
-    optionsFirst
-      ? runtimeStart<T>(workflow, stamped as never)
-      : runtimeStart<T>(
-          workflow,
-          (argsOrOptions ?? []) as never,
-          stamped as never
-        )
-  ) as Promise<Run<T>>;
+  return runtimeStart<T>(...withStartOptions(args, { specVersion: target }));
+}
+
+/**
+ * The engine {@link startTracked} asks for when the call names none, and the
+ * runs it started that way. Bound per test by {@link runOnEngine}.
+ */
+interface EngineOverride {
+  runtime: WorkflowVmMode;
+  runs: Run<unknown>[];
+}
+
+const engineOverrideStorage = new AsyncLocalStorage<EngineOverride>();
+
+/**
+ * Run `fn` with every {@link startTracked} call inside it defaulting to
+ * `start({ runtime })`, which takes precedence over the `WORKFLOW_VM` the lane
+ * sets. Resolves with the runs started that way, so the caller can check the
+ * engine they ran on. A `start()` that names its own `runtime` keeps it, and
+ * runs the app starts itself (child runs, API routes) are not affected.
+ */
+export async function runOnEngine(
+  runtime: WorkflowVmMode,
+  fn: () => unknown
+): Promise<Run<unknown>[]> {
+  const override: EngineOverride = { runtime, runs: [] };
+  await engineOverrideStorage.run(override, async () => {
+    await fn();
+  });
+  return override.runs;
 }
 
 /**
@@ -1218,16 +1306,22 @@ export async function startAtTargetSpecVersion<T>(
  * CI-level retry remains the backstop.
  */
 export async function startTracked<T>(
-  ...args: Parameters<typeof runtimeStart<T>>
+  ...callArgs: Parameters<typeof runtimeStart<T>>
 ): Promise<Run<T>> {
+  const engineOverride = engineOverrideStorage.getStore();
+  const args = engineOverride
+    ? withStartOptions(callArgs, { runtime: engineOverride.runtime })
+    : callArgs;
   const run = await startAtTargetSpecVersion<T>(...args);
   trackRun(run);
   if (await waitForRunPickup(run)) {
+    engineOverride?.runs.push(run);
     return run;
   }
 
   const replacement = await startAtTargetSpecVersion<T>(...args);
   trackRun(replacement);
+  engineOverride?.runs.push(replacement);
   recordInfraEvent({
     kind: 'run-pickup-stall',
     runId: run.runId,
@@ -1619,6 +1713,71 @@ export const cliHealthJson = async (options?: { timeout?: number }) => {
 };
 
 /**
+ * Repeat `read` until `predicate` holds or `timeoutMs` passes, and return the
+ * last completed read either way so the caller's assertions report what was
+ * seen rather than a bare timeout.
+ *
+ * - A read that throws is retried like one that has not converged: a
+ *   transient failure should not end the poll.
+ * - A read still pending after `attemptTimeoutMs` is abandoned and retried,
+ *   so one stalled request cannot outlast the whole budget. The poll is
+ *   therefore bounded by `timeoutMs + attemptTimeoutMs`.
+ * - If no read completed in time, the last failure is thrown.
+ */
+export async function readUntil<T>(
+  read: () => Promise<T>,
+  predicate: (value: T) => boolean,
+  {
+    timeoutMs = 30_000,
+    intervalMs = 1_000,
+    attemptTimeoutMs = 10_000,
+  }: {
+    timeoutMs?: number;
+    intervalMs?: number;
+    attemptTimeoutMs?: number;
+  } = {}
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last: { value: T } | undefined;
+  let lastError: unknown;
+  for (;;) {
+    const attempt = new AbortController();
+    try {
+      const value = await Promise.race([
+        read(),
+        sleep(attemptTimeoutMs, undefined, { signal: attempt.signal }).then(
+          () => {
+            throw new Error(
+              `readUntil: a read did not finish within ${attemptTimeoutMs}ms`
+            );
+          }
+        ),
+      ]);
+      last = { value };
+      let satisfied = false;
+      try {
+        satisfied = predicate(value);
+      } catch {
+        // Malformed intermediate state (e.g. `.find()` returned undefined)
+        // counts as not-yet-converged.
+      }
+      if (satisfied) return value;
+    } catch (err) {
+      lastError = err;
+    } finally {
+      // Settles the timer's promise as a rejection nobody awaits any more;
+      // `Promise.race` already holds a handler for it.
+      attempt.abort();
+    }
+    if (Date.now() >= deadline) {
+      if (last) return last.value;
+      throw lastError;
+    }
+    await sleep(intervalMs);
+  }
+}
+
+/**
  * Poll `cliInspectJson(args)` until `predicate(json)` holds, or the timeout
  * elapses — in which case the LAST result is returned so the caller's
  * assertions still run and produce a real failure message.
@@ -1629,30 +1788,23 @@ export const cliHealthJson = async (options?: { timeout?: number }) => {
  * missing or carry stale pending/running statuses for a few seconds
  * before converging on the durable state.
  */
-export const cliInspectJsonUntil = async (
+export const cliInspectJsonUntil = (
   args: string,
+  // biome-ignore lint/suspicious/noExplicitAny: raw CLI JSON
   predicate: (json: any) => boolean,
   {
     timeoutMs = 30_000,
     intervalMs = 2_000,
   }: { timeoutMs?: number; intervalMs?: number } = {}
-): Promise<any> => {
-  const deadline = Date.now() + timeoutMs;
   // biome-ignore lint/suspicious/noExplicitAny: raw CLI JSON
-  let json: any;
-  for (;;) {
-    ({ json } = await cliInspectJson(args));
-    let satisfied = false;
-    try {
-      satisfied = predicate(json);
-    } catch {
-      // Malformed intermediate state (e.g. `.find()` returned undefined)
-      // counts as not-yet-converged.
-    }
-    if (satisfied || Date.now() >= deadline) return json;
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
-  }
-};
+): Promise<any> =>
+  readUntil(async () => (await cliInspectJson(args)).json, predicate, {
+    timeoutMs,
+    intervalMs,
+    // `awaitCommand` already bounds each CLI invocation, with a budget sized
+    // for slow process startup; a second, shorter one here would cut it off.
+    attemptTimeoutMs: defaultCliTimeoutMs + 5_000,
+  });
 
 /**
  * The `name` / `message` of a failed run, from whatever shape the World
